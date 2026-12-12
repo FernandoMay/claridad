@@ -476,6 +476,49 @@ const run = async () => {
     assert.equal(r.status, 403);
   });
 
+  await test("priorización: términos de urgencia suben la prioridad y dejan razón", async () => {
+    const headers = { Origin: "http://localhost:8787", "Content-Type": "application/json" };
+    let r = await worker.fetch(req("/api/content/ingest", { method: "POST", headers, body: JSON.stringify({ items: [{ external_id: "prio-1", source_slug: "boe", source_name: "BOE", source_category: "primaria", source_rigor: 100, title: "Alerta urgente: real decreto de emergencia aprobado", published_at: new Date().toISOString() }] }) }), env, null);
+    assert.equal(r.status, 201);
+    const { data } = await resJson(r);
+    r = await worker.fetch(req("/api/content/process/" + data.ingested[0].id, { method: "POST", headers: { Origin: "http://localhost:8787" } }), env, null);
+    assert.equal(r.status, 200);
+    const row = await env.DB.prepare("SELECT priority, priority_reason FROM topics WHERE title = ?1").bind("Alerta urgente: real decreto de emergencia aprobado").first();
+    assert.ok(row.priority > 50);
+    assert.match(row.priority_reason, /urgencia/);
+  });
+
+  await test("dedupe: procesar el mismo título+fuente incrementa dedup_count", async () => {
+    const headers = { Origin: "http://localhost:8787", "Content-Type": "application/json" };
+    for (const external_id of ["dedup-1", "dedup-2"]) {
+      const r1 = await worker.fetch(req("/api/content/ingest", { method: "POST", headers, body: JSON.stringify({ items: [{ external_id, source_slug: "reuters", source_name: "Reuters", source_category: "agencia", title: "Título repetido en dos notas" }] }) }), env, null);
+      const d1 = (await resJson(r1)).data;
+      const r2 = await worker.fetch(req("/api/content/process/" + d1.ingested[0].id, { method: "POST", headers: { Origin: "http://localhost:8787" } }), env, null);
+      assert.equal(r2.status, 200);
+    }
+    const row = await env.DB.prepare("SELECT dedup_count FROM topics WHERE title = ?1").bind("Título repetido en dos notas").first();
+    assert.equal(row.dedup_count, 1);
+  });
+
+  await test("briefing: agrupa por estado y expone procedencia", async () => {
+    const r = await worker.fetch(req("/api/briefing"), env, null);
+    const { status, data } = await resJson(r);
+    assert.equal(status, 200);
+    assert.ok(data.generated_at);
+    assert.ok(Array.isArray(data.sections));
+    const all = data.sections.flatMap((s) => s.topics);
+    assert.ok(all.length >= 1);
+    const withSources = all.find((t) => t.sources.length > 0);
+    assert.ok(withSources, "al menos un tema con fuentes");
+    assert.ok(withSources.sources[0].rigor >= 0);
+  });
+
+  await test("trazabilidad: hechos del pipeline llevan origin=ingest", async () => {
+    const rows = await env.DB.prepare("SELECT origin, COUNT(*) AS n FROM topic_facts GROUP BY origin").all();
+    const ingest = rows.results.find((r) => r.origin === "ingest");
+    assert.ok(ingest && ingest.n >= 1);
+  });
+
   console.log(`\n${passed} pruebas pasaron.`);
 };
 

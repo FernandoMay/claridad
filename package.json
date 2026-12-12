@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "wrangler dev --port 8787",
     "test": "node test/worker.test.mjs",
+    "demo": "node scripts/demo-flow.mjs",
     "deploy": "wrangler deploy",
     "db:migrate:local": "wrangler d1 execute claridad-db --local --file=./schema.sql",
     "db:seed:local": "wrangler d1 execute claridad-db --local --file=./seed.sql",

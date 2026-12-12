@@ -29,6 +29,12 @@ npm run db:reset:local   # crear tablas + datos demo
 npm run dev              # http://localhost:8787
 ```
 
+## Demo de un comando (sin servidor ni red)
+
+```bash
+npm run demo   # ingesta 3 fuentes + duplicado, procesa y muestra el briefing
+```
+
 ## API
 
 | Ruta | Método | Descripción |
@@ -37,6 +43,7 @@ npm run dev              # http://localhost:8787
 | `/api/sources` | GET | Fuentes con rigor y nº de citas |
 | `/api/topics` | GET | Temas del día, ordenados por prioridad |
 | `/api/topics/:slug` | GET | Ficha completa: hechos + fuentes primarias |
+| `/api/briefing` | GET | Briefing diario: temas por estado con prioridad razonada y procedencia |
 | `/api/rules?text=...` | POST | Regla en lenguaje natural (parser mínimo) |
 | `/api/rules` | GET | Reglas registradas |
 | `/api/sessions?topic=ID&action=...` | POST | Registro de lectura (métrica de utilidad) |

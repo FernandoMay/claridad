@@ -143,7 +143,7 @@ export default {
           // nunca muestre 0 cuando la trazabilidad existe.
           const topics = await env.DB.prepare(
             `SELECT t.id, t.slug, t.title, t.summary, t.status, t.edition, t.priority,
-                    t.dedup_count, t.deadline,
+                    t.priority_reason, t.dedup_count, t.deadline,
                     COUNT(ts.source_id) AS sources_count
                FROM topics t
                LEFT JOIN topic_sources ts ON ts.topic_id = t.id
@@ -153,13 +153,84 @@ export default {
           return json({ topics: topics.results }, 200, null, request);
         }
 
+        // Briefing diario: temas de la edición agrupados por estado, con
+        // prioridad razonada y procedencia (hechos + fuentes) por tema.
+        case pathname === "/api/briefing": {
+          const edition = new URL(request.url).searchParams.get("edition") || "matutina";
+          const topics = await env.DB.prepare(
+            `SELECT t.id, t.slug, t.title, t.summary, t.status, t.edition, t.priority,
+                    t.priority_reason, t.dedup_count, t.deadline
+               FROM topics t
+              WHERE t.edition = ?1
+              ORDER BY t.priority DESC, t.id`
+          ).bind(edition).all();
+
+          const ids = topics.results.map((t) => t.id);
+          let facts = [];
+          let sources = [];
+          if (ids.length) {
+            const ph = ids.map((_, i) => `?${i + 1}`).join(",");
+            const [f, s] = await Promise.all([
+              env.DB.prepare(
+                `SELECT topic_id, kind, label, detail, verification, confidence, COALESCE(origin, 'manual') AS origin
+                   FROM topic_facts WHERE topic_id IN (${ph}) ORDER BY id`
+              ).bind(...ids).all(),
+              env.DB.prepare(
+                `SELECT ts.topic_id, s.slug, s.name, s.category, s.rigor, ts.reference, ts.note
+                   FROM topic_sources ts JOIN sources s ON s.id = ts.source_id
+                  WHERE ts.topic_id IN (${ph}) ORDER BY ts.reference`
+              ).bind(...ids).all(),
+            ]);
+            facts = f.results;
+            sources = s.results;
+          }
+
+          const groupBy = (rows) => rows.reduce((acc, row) => {
+            const { topic_id, ...rest } = row;
+            (acc[topic_id] ||= []).push(rest);
+            return acc;
+          }, {});
+          const factsBy = groupBy(facts);
+          const sourcesBy = groupBy(sources);
+
+          const sections = [
+            ["atencion", "Atención"],
+            ["novedad", "Novedad"],
+            ["fondo", "Fondo"],
+            ["nuevo", "Sin curar"],
+          ].map(([status, label]) => ({
+            status,
+            label,
+            topics: topics.results
+              .filter((t) => t.status === status)
+              .map((t) => ({
+                slug: t.slug,
+                title: t.title,
+                summary: t.summary,
+                priority: t.priority,
+                priority_reason: t.priority_reason,
+                dedup_count: t.dedup_count,
+                deadline: t.deadline,
+                facts: factsBy[t.id] || [],
+                sources: sourcesBy[t.id] || [],
+              })),
+          })).filter((section) => section.topics.length);
+
+          return json({
+            edition,
+            generated_at: new Date().toISOString(),
+            totals: Object.fromEntries(sections.map((s) => [s.status, s.topics.length])),
+            sections,
+          }, 200, null, request);
+        }
+
         case /^\/api\/topics\/[\w-]+$/.test(pathname): {
           const slug = decodeURIComponent(pathname.split("/").pop());
           const topic = await env.DB.prepare(`SELECT * FROM topics WHERE slug = ?1`).bind(slug).first();
           if (!topic) return errorResponse(request, 404, "tema no encontrado");
           const [facts, sources] = await Promise.all([
             env.DB.prepare(
-              `SELECT kind, label, detail, verification, confidence
+              `SELECT kind, label, detail, verification, confidence, COALESCE(origin, 'manual') AS origin
                  FROM topic_facts WHERE topic_id = ?1 ORDER BY confidence DESC, id`
             ).bind(topic.id).all(),
             env.DB.prepare(
@@ -665,15 +736,18 @@ async function processIngestItem(env, item) {
   if (existing) {
     topicId = existing.id;
     topicSlug = existing.slug;
+    // Hipótesis B: cada artículo redundante consolidado queda contado en el tema.
+    await env.DB.prepare(`UPDATE topics SET dedup_count = dedup_count + 1 WHERE id = ?1`).bind(topicId).run();
   } else {
     // Generar slug único.
     const existingSlugs = await env.DB.prepare(`SELECT slug FROM topics`).all();
     const slug = slugify(item.title, existingSlugs.results.map(r => r.slug));
     const summary = item.summary || item.title;
     const now = new Date().toISOString().slice(0, 10);
+    const pr = priorityForItem(item);
     const tr = await env.DB.prepare(
-      `INSERT INTO topics (slug, title, summary, status, edition, priority, deadline, created_at) VALUES (?1, ?2, ?3, 'nuevo', 'matutina', 50, ?4, ?5)`
-    ).bind(slug, item.title, summary, item.published_at ? item.published_at.slice(0, 10) : null, now).run();
+      `INSERT INTO topics (slug, title, summary, status, edition, priority, priority_reason, deadline, created_at) VALUES (?1, ?2, ?3, 'nuevo', 'matutina', ?4, ?5, ?6, ?7)`
+    ).bind(slug, item.title, summary, pr.score, pr.reason, item.published_at ? item.published_at.slice(0, 10) : null, now).run();
     topicId = tr.meta.last_row_id;
     topicSlug = slug;
   }
@@ -690,7 +764,7 @@ async function processIngestItem(env, item) {
   // Si el item trae un summary, registrar como hecho de tipo 'hecho'.
   if (item.summary && item.summary !== item.title) {
     await env.DB.prepare(
-      `INSERT INTO topic_facts (topic_id, kind, label, detail, verification, confidence) VALUES (?1, 'hecho', 'Resumen de la fuente', ?2, ?3, ?4)`
+      `INSERT INTO topic_facts (topic_id, kind, label, detail, verification, confidence, origin) VALUES (?1, 'hecho', 'Resumen de la fuente', ?2, ?3, ?4, 'ingest')`
     ).bind(topicId, item.summary, `Fuente: ${item.source_name} (${item.source_category})`, confidenceForCategory(item.source_category)).run();
   }
 
@@ -698,6 +772,34 @@ async function processIngestItem(env, item) {
   await env.DB.prepare(`UPDATE content_ingest SET status = 'procesado' WHERE id = ?1`).bind(item.id).run();
 
   return { topic_id: topicId, topic_slug: topicSlug, source_slug: item.source_slug };
+}
+
+const URGENCY_TERMS = ["alerta", "urgente", "emergencia", "evacuación", "evacuacion", "sancionado", "aprobado", "real decreto", "ley", "rescate", "muertes", "huelga", "cierre", "impuesto", "multa", "crisis"];
+
+/** Prioridad 0-100 con razón legible. Heurística declarada (sin IA). */
+function priorityForItem(item) {
+  const rigor = Number(item.source_rigor ?? 90);
+  let score = Math.round(rigor * 0.45); // rigor 100 -> 45, 90 -> 40
+  const reasons = [`rigor ${rigor} (${item.source_category})`];
+
+  const text = `${item.title || ""} ${item.summary || ""}`.toLowerCase();
+  const hits = URGENCY_TERMS.filter((term) => text.includes(term));
+  if (hits.length) {
+    const boost = Math.min(30, hits.length * 10);
+    score += boost;
+    reasons.push(`urgencia: ${hits.slice(0, 4).join(", ")} (+${boost})`);
+  }
+
+  if (item.published_at) {
+    const days = (Date.now() - new Date(item.published_at).getTime()) / 86400000;
+    if (Number.isFinite(days) && days <= 2) {
+      score += 15;
+      reasons.push("publicado hace <=2 días (+15)");
+    }
+  }
+
+  score = Math.max(0, Math.min(100, score));
+  return { score, reason: reasons.join(" · ") };
 }
 
 /** Nivel de confianza básico derivado de la categoría de la fuente (enriquecimiento

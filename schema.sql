@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS topics (
   dedup_count INTEGER NOT NULL DEFAULT 0 CHECK (dedup_count >= 0),
   sources_count INTEGER NOT NULL DEFAULT 0 CHECK (sources_count >= 0),
   deadline TEXT,
+  -- Motor de priorización: por qué este tema tiene su prioridad (legible).
+  priority_reason TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -37,7 +39,9 @@ CREATE TABLE IF NOT EXISTS topic_facts (
   label TEXT NOT NULL,
   detail TEXT,
   verification TEXT,
-  confidence TEXT CHECK (confidence IN ('alta', 'media', 'disputa'))
+  confidence TEXT CHECK (confidence IN ('alta', 'media', 'disputa')),
+  -- Trazabilidad: 'manual' (curado a mano) vs 'ingest' (generado por el pipeline).
+  origin TEXT NOT NULL DEFAULT 'manual' CHECK (origin IN ('manual', 'ingest'))
 );
 
 -- Trazabilidad: cada tema cita fuentes concretas
